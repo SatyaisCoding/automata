@@ -61,6 +61,13 @@ public class RecoveryAgent {
     public RecoveryResult runRecoveryLoop(List<FileChange> initialChanges,
                                           String preferredModel,
                                           boolean injectDemoError) {
+        return runRecoveryLoop(null, initialChanges, preferredModel, injectDemoError);
+    }
+
+    public RecoveryResult runRecoveryLoop(String jobId,
+                                          List<FileChange> initialChanges,
+                                          String preferredModel,
+                                          boolean injectDemoError) {
         logStreamService.broadcast("[INFO] Recovery Agent initializing self-healing pipeline...");
 
         RecoveryResult result = new RecoveryResult();
@@ -119,11 +126,11 @@ public class RecoveryAgent {
             // ──────────────────────────────────────────────────────────────────
             // GATE 2: Real compiler validation (Compiler-in-the-Loop)
             // ──────────────────────────────────────────────────────────────────
-            logStreamService.broadcast("[INFO] Gate 2 — Compiler sandbox (running real compiler)...");
+            logStreamService.broadcast("[INFO] Gate 2 — Compiler sandbox (running real compiler in ephemeral workspace)...");
             validationMode = "compiler";
 
             CompilationResult compResult = codeValidatorService.getCompilationResult(
-                    currentChanges, System.getProperty("user.dir"));
+                    jobId, currentChanges, System.getProperty("user.dir"));
 
             lastCompilerOutput = compResult.getRawOutput();
             long ms = compResult.getDurationMs();

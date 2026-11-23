@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.automata.model.JiraTicket;
 import com.automata.service.JiraWebhookService;
+import com.automata.service.idempotency.IdempotencyService;
+import com.automata.service.queue.IncidentQueueService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -27,6 +29,12 @@ public class GitHubIssueController {
     private JiraWebhookService jiraWebhookService;
 
     @Autowired
+    private IncidentQueueService incidentQueueService;
+
+    @Autowired
+    private IdempotencyService idempotencyService;
+
+    @Autowired
     private ObjectMapper objectMapper;
 
     @Value("${automata.webhook.github-secret:}")
@@ -42,7 +50,8 @@ public class GitHubIssueController {
     public ResponseEntity<Map<String, Object>> handleGitHubWebhook(
             @RequestBody String rawPayload,
             @RequestHeader(value = "X-Hub-Signature-256", required = false) String signatureHeader,
-            @RequestParam(value = "model", required = false) String modelParam) {
+            @RequestParam(value = "model", required = false) String modelParam,
+            @RequestParam(value = "sync", required = false, defaultValue = "false") boolean sync) {
 
         try {
             // Verify GitHub webhook signature if a secret is configured
@@ -81,31 +90,58 @@ public class GitHubIssueController {
                 return ResponseEntity.badRequest().body(Map.of("error", "Invalid webhook payload structure: missing 'issue'"));
             }
 
-            // Map GitHub payload to JiraTicket model
-            // Title: issue.title
-            // Description: issue.body
-            // Key: GH-{number}
-            // ID: issue.id
             JiraTicket ticket = JiraTicket.builder()
                     .id(issue.path("id").asText(""))
                     .key("GH-" + issue.path("number").asInt())
                     .summary(issue.path("title").asText(""))
                     .description(issue.path("body").asText(""))
-                    .priority("Medium") // Default priority for GitHub issues
+                    .priority("Medium")
                     .build();
 
-            log.info("[START] Triggered via GitHub webhook. Processing ticket: {}", ticket.getKey());
+            String jobId = "job-" + ticket.getKey() + "-" + System.currentTimeMillis();
 
-            // Determine preferred model
-            String preferredModel = modelParam;
-
-            Map<String, Object> result = jiraWebhookService.processWebhook(ticket, preferredModel, "GitHub");
-
-            if ("failed".equals(result.get("status"))) {
-                return ResponseEntity.internalServerError().body(result);
+            // 1. Enforce Cluster-Wide Idempotency (Atomic SET NX via Redis or In-Memory)
+            boolean acquired = idempotencyService.tryAcquire(ticket.getKey(), jobId);
+            if (!acquired) {
+                String activeJobId = idempotencyService.getActiveJobId(ticket.getKey());
+                log.warn("[Idempotency] GitHub webhook duplicate rejected for ticket '{}'. Active jobId: '{}'",
+                        ticket.getKey(), activeJobId);
+                return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                        "status", "already_processing",
+                        "message", "Issue " + ticket.getKey() + " is already currently being processed.",
+                        "ticketKey", ticket.getKey(),
+                        "activeJobId", activeJobId != null ? activeJobId : "unknown",
+                        "statusUrl", "/api/jobs/" + (activeJobId != null ? activeJobId : "")
+                ));
             }
 
-            return ResponseEntity.ok(result);
+            // 2. Synchronous mode (opt-in for CLI/testing tools)
+            if (sync) {
+                log.info("[GitHubWebhook] Executing synchronously for ticket '{}' (sync=true requested)", ticket.getKey());
+                try {
+                    Map<String, Object> result = jiraWebhookService.processWebhook(ticket, modelParam, "GitHub");
+                    if ("failed".equals(result.get("status"))) {
+                        return ResponseEntity.internalServerError().body(result);
+                    }
+                    return ResponseEntity.ok(result);
+                } finally {
+                    idempotencyService.release(ticket.getKey());
+                }
+            }
+
+            // 3. Asynchronous Mode (Production Standard: HTTP 202 Accepted returned in < 30ms)
+            incidentQueueService.submitJob(ticket, modelParam, "GitHub", jobId);
+            log.info("[GitHubWebhook] Successfully enqueued ticket '{}' as jobId '{}'. Returning HTTP 202 Accepted.",
+                    ticket.getKey(), jobId);
+
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
+                    "status", "accepted",
+                    "message", "GitHub issue accepted. Processing asynchronously on virtual thread worker.",
+                    "jobId", jobId,
+                    "ticketKey", ticket.getKey(),
+                    "statusUrl", "/api/jobs/" + jobId,
+                    "streamUrl", "/api/stream/logs?jobId=" + jobId
+            ));
         } catch (Exception e) {
             log.error("[ERROR] Failed to process GitHub webhook: {}", e.getMessage(), e);
             return ResponseEntity.internalServerError().body(Map.of("error", "Internal server error: " + e.getMessage()));

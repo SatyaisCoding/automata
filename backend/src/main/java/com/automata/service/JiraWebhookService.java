@@ -143,7 +143,7 @@ public class JiraWebhookService {
             boolean injectDemoError = (ticket.getKey() != null && ticket.getKey().toUpperCase().contains("PROD-1234")) ||
                                       (ticket.getSummary() != null && ticket.getSummary().toUpperCase().contains("PROD-1234")) ||
                                       (ticket.getDescription() != null && ticket.getDescription().toUpperCase().contains("PROD-1234"));
-            RecoveryAgent.RecoveryResult recoveryResult = recoveryAgent.runRecoveryLoop(fileChanges, preferredModel, injectDemoError);
+            RecoveryAgent.RecoveryResult recoveryResult = recoveryAgent.runRecoveryLoop(ticket.getKey(), fileChanges, preferredModel, injectDemoError);
 
             if (!recoveryResult.success) {
                 logStreamService.broadcast("[ERROR] Self-healing recovery failed validation checks.");

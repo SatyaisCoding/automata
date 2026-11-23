@@ -2,24 +2,37 @@ package com.automata.service;
 
 import com.automata.model.CompilationResult;
 import com.automata.model.FileChange;
+import com.automata.service.sandbox.EphemeralWorkspace;
+import com.automata.service.sandbox.IsolatedProcessRunner;
+import com.automata.service.sandbox.ProcessExecutionResult;
+import com.automata.service.sandbox.WorkspaceManager;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.io.*;
-import java.nio.file.*;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
-import java.util.concurrent.*;
-import java.util.regex.*;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * CompilerSandboxService — Compiler-in-the-Loop self-healing engine.
+ * CompilerSandboxService — Enterprise-grade Compiler-in-the-Loop engine.
  *
- * <p>Writes AI-generated file patches into a temporary sandbox directory,
- * runs the real compiler (Maven or Node), captures the exit code and
- * error output, then restores all originals — leaving the live project
- * untouched.
+ * <p>Never mutates host application files. Each compilation or test validation run:
+ * <ol>
+ *   <li>Provisions an isolated {@link EphemeralWorkspace} via {@link WorkspaceManager}.</li>
+ *   <li>Applies AI-generated patches exclusively within the ephemeral directory.</li>
+ *   <li>Executes compiler toolchains through {@link IsolatedProcessRunner} (Tier 1 Docker or Tier 2 Sanitized ProcessBuilder).</li>
+ *   <li>Captures errors and execution telemetry.</li>
+ *   <li>Automatically tears down the ephemeral workspace via {@code AutoCloseable}, leaving the host 100% clean.</li>
+ * </ol>
  */
 @Slf4j
 @Service
@@ -37,7 +50,11 @@ public class CompilerSandboxService {
     @Value("${automata.compiler.project-root:}")
     private String configuredProjectRoot;
 
-    private static final int MAX_OUTPUT_CHARS = 4000;
+    @Autowired
+    private WorkspaceManager workspaceManager;
+
+    @Autowired
+    private IsolatedProcessRunner isolatedProcessRunner;
 
     // Regex patterns for extracting Java/Maven compiler errors
     private static final Pattern JAVA_ERROR_PATTERN =
@@ -63,14 +80,23 @@ public class CompilerSandboxService {
     }
 
     /**
-     * Main entry point: patches files in a temp sandbox, compiles, captures errors,
-     * then restores originals.
-     *
-     * @param fileChanges the AI-generated patches to validate
-     * @param projectRoot the root of the project (where pom.xml / package.json lives)
-     * @return CompilationResult with pass/fail, errors, and raw output
+     * Backward-compatible entry point: generates a random execution job ID.
      */
     public CompilationResult runCompilerCheck(List<FileChange> fileChanges, String projectRoot) {
+        String randomJobId = "sandbox-" + UUID.randomUUID().toString().substring(0, 8);
+        return runCompilerCheck(randomJobId, fileChanges, projectRoot);
+    }
+
+    /**
+     * Main entry point: creates an ephemeral workspace, compiles patches in isolation,
+     * and guarantees automatic cleanup without host file mutations.
+     *
+     * @param jobId unique job or ticket key (e.g., "PROD-1234")
+     * @param fileChanges the AI-generated patches to validate
+     * @param projectRoot the root of the project (where pom.xml / package.json lives)
+     * @return CompilationResult with pass/fail, errors, raw output, and telemetry
+     */
+    public CompilationResult runCompilerCheck(String jobId, List<FileChange> fileChanges, String projectRoot) {
         if (!compilerEnabled) {
             log.info("[CompilerSandbox] Compiler validation disabled via config. Skipping.");
             return CompilationResult.builder()
@@ -83,14 +109,13 @@ public class CompilerSandboxService {
                     .build();
         }
 
-        // Resolve project root: use config value if set, otherwise use detected root
         String resolvedRoot = resolveProjectRoot(projectRoot);
         String projectType = detectProjectType(resolvedRoot);
 
-        log.info("[CompilerSandbox] Detected project type: {} at {}", projectType, resolvedRoot);
+        log.info("[CompilerSandbox:{}] Project type: {} at {}", jobId, projectType, resolvedRoot);
 
         if ("unknown".equals(projectType)) {
-            log.warn("[CompilerSandbox] Cannot determine project type, falling back to brace check only.");
+            log.warn("[CompilerSandbox:{}] Cannot determine project type, skipping compiler check.", jobId);
             return CompilationResult.builder()
                     .passed(true)
                     .exitCode(0)
@@ -101,161 +126,66 @@ public class CompilerSandboxService {
                     .build();
         }
 
-        // Back up originals and write patched files
-        Map<Path, String> backups = new LinkedHashMap<>();
-        List<Path> newFiles = new ArrayList<>();
-        try {
-            applyPatches(fileChanges, resolvedRoot, backups, newFiles);
-        } catch (IOException e) {
-            log.error("[CompilerSandbox] Failed to write patches: {}", e.getMessage());
+        // Ephemeral Sandbox Execution: Host files are NEVER touched!
+        try (EphemeralWorkspace workspace = workspaceManager.createWorkspace(jobId, resolvedRoot)) {
+            log.info("[CompilerSandbox:{}] Ephemeral workspace initialized at {}", jobId, workspace.getWorkspaceDir());
+
+            // Apply patches strictly into ephemeral directory
+            workspace.applyPatches(fileChanges);
+
+            List<String> command = buildCommand(projectType);
+            log.info("[CompilerSandbox:{}] Running build: {} in {}", jobId, String.join(" ", command), workspace.getWorkspaceDir());
+
+            ProcessExecutionResult exec = isolatedProcessRunner.execute(
+                    workspace, projectType, command, timeoutSeconds);
+
+            boolean passed = (exec.getExitCode() == 0);
+            List<String> errors = passed ? Collections.emptyList() : parseCompilerErrors(exec.getRawOutput(), projectType);
+
+            log.info("[CompilerSandbox:{}] Compiler {} in {}ms (exit={}, tier={}). Errors: {}",
+                    jobId, passed ? "PASSED" : "FAILED", exec.getDurationMs(), exec.getExitCode(),
+                    exec.getExecutionTier(), errors.size());
+
+            return CompilationResult.builder()
+                    .passed(passed)
+                    .exitCode(exec.getExitCode())
+                    .rawOutput(exec.getRawOutput())
+                    .compilerErrors(errors)
+                    .projectType(projectType)
+                    .durationMs(exec.getDurationMs())
+                    .build();
+
+        } catch (Exception e) {
+            log.error("[CompilerSandbox:{}] Sandbox execution error: {}", jobId, e.getMessage(), e);
             return CompilationResult.builder()
                     .passed(false)
                     .exitCode(-1)
-                    .rawOutput("Failed to write sandbox patches: " + e.getMessage())
-                    .compilerErrors(List.of("Sandbox setup error: " + e.getMessage()))
+                    .rawOutput("Sandbox execution failure: " + e.getMessage())
+                    .compilerErrors(List.of("Sandbox execution error: " + e.getMessage()))
                     .projectType(projectType)
                     .durationMs(0)
                     .build();
         }
-
-        // Run the compiler
-        CompilationResult result;
-        try {
-            result = executeCompiler(projectType, resolvedRoot);
-        } finally {
-            // Always restore originals — even if compiler throws
-            restoreOriginals(backups, newFiles);
-        }
-
-        return result;
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Private helpers
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /**
-     * Writes patched file content to the project tree.
-     * Backs up any file that already exists so it can be restored later.
-     */
-    private void applyPatches(List<FileChange> fileChanges,
-                               String projectRoot,
-                               Map<Path, String> backups,
-                               List<Path> newFiles) throws IOException {
-        Path root = Paths.get(projectRoot);
-        for (FileChange fc : fileChanges) {
-            if (fc.getPath() == null || fc.getContent() == null) continue;
-
-            // Strip leading "/" if present so we get a relative path
-            String relative = fc.getPath().startsWith("/")
-                    ? fc.getPath().substring(1)
-                    : fc.getPath();
-
-            Path target = root.resolve(relative).normalize();
-
-            if (!target.startsWith(root)) {
-                log.warn("[CompilerSandbox] Path escape attempt blocked: {}", fc.getPath());
-                continue;
-            }
-
-            if (Files.exists(target)) {
-                // Back up existing content
-                backups.put(target, Files.readString(target));
-            } else {
-                // Track new files so we can delete them on restore
-                newFiles.add(target);
-                Files.createDirectories(target.getParent());
-            }
-
-            Files.writeString(target, fc.getContent());
-            log.info("[CompilerSandbox] Patched: {}", relative);
-        }
     }
 
     /**
-     * Builds and executes the compiler command, waits for output, and
-     * returns a structured CompilationResult.
+     * Build the command array for the detected project type.
      */
-    private CompilationResult executeCompiler(String projectType, String projectRoot) {
-        List<String> command = buildCommand(projectType);
-        log.info("[CompilerSandbox] Running: {} in {}", String.join(" ", command), projectRoot);
-
-        long startMs = System.currentTimeMillis();
-        StringBuilder outputBuilder = new StringBuilder();
-        int exitCode = -1;
-
-        try {
-            ProcessBuilder pb = new ProcessBuilder(command);
-            pb.directory(new File(projectRoot));
-            pb.redirectErrorStream(true); // merge stderr into stdout
-            pb.environment().put("MAVEN_OPTS", "-Xmx256m"); // limit memory in sandbox
-
-            Process process = pb.start();
-
-            // Read output in a separate thread to avoid blocking
-            CompletableFuture<String> outputFuture = CompletableFuture.supplyAsync(() -> {
-                try (BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(process.getInputStream()))) {
-                    return reader.lines().collect(Collectors.joining("\n"));
-                } catch (IOException e) {
-                    return "[Error reading output]: " + e.getMessage();
-                }
-            });
-
-            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-                log.warn("[CompilerSandbox] Compiler timed out after {}s", timeoutSeconds);
-                outputBuilder.append("[TIMEOUT] Compiler did not finish within ")
-                        .append(timeoutSeconds).append(" seconds.");
-                exitCode = -2;
-            } else {
-                exitCode = process.exitValue();
-                String rawOut = outputFuture.get(5, TimeUnit.SECONDS);
-                outputBuilder.append(rawOut);
-            }
-
-        } catch (Exception e) {
-            log.error("[CompilerSandbox] Compiler execution error: {}", e.getMessage());
-            outputBuilder.append("[ERROR] ").append(e.getMessage());
-            exitCode = -1;
-        }
-
-        long durationMs = System.currentTimeMillis() - startMs;
-        String rawOutput = truncate(outputBuilder.toString(), MAX_OUTPUT_CHARS);
-        boolean passed = (exitCode == 0);
-        List<String> errors = passed ? Collections.emptyList() : parseCompilerErrors(rawOutput, projectType);
-
-        log.info("[CompilerSandbox] Compiler {} in {}ms (exit={}). Errors: {}",
-                passed ? "PASSED" : "FAILED", durationMs, exitCode, errors.size());
-
-        return CompilationResult.builder()
-                .passed(passed)
-                .exitCode(exitCode)
-                .rawOutput(rawOutput)
-                .compilerErrors(errors)
-                .projectType(projectType)
-                .durationMs(durationMs)
-                .build();
-    }
-
-    /** Build the OS command array for the detected project type */
     private List<String> buildCommand(String projectType) {
         if ("maven".equals(projectType)) {
-            // Use mvn compile (fast) or mvn test (thorough) based on config
             String goal = runTests ? "test" : "compile";
-            // Try to find mvn on PATH; on macOS it may be via brew or wrapper
             String mvn = findExecutable("mvn", "./mvnw");
             return List.of(mvn, goal, "-q", "--no-transfer-progress", "-DskipTests=" + !runTests);
         } else {
-            // Node/npm: run tests in CI mode (no watch)
             String npm = findExecutable("npm", "npm");
             return List.of(npm, runTests ? "test" : "run", runTests ? "--" : "build",
                     runTests ? "--watchAll=false" : "");
         }
     }
 
-    /** Finds the first available executable from candidates */
+    /**
+     * Finds the first available executable from candidates.
+     */
     private String findExecutable(String... candidates) {
         for (String candidate : candidates) {
             try {
@@ -269,12 +199,11 @@ public class CompilerSandboxService {
                 }
             } catch (Exception ignored) { /* fall through to next candidate */ }
         }
-        return candidates[candidates.length - 1]; // last candidate as default
+        return candidates[candidates.length - 1];
     }
 
     /**
      * Parses compiler error lines from raw output using language-specific regex patterns.
-     * Falls back to a generic "error:" scan if specific patterns yield no results.
      */
     private List<String> parseCompilerErrors(String rawOutput, String projectType) {
         if (rawOutput == null || rawOutput.isBlank()) return Collections.emptyList();
@@ -300,26 +229,9 @@ public class CompilerSandboxService {
         return matches;
     }
 
-    /** Restores original files and deletes any newly created files from the patch */
-    private void restoreOriginals(Map<Path, String> backups, List<Path> newFiles) {
-        for (Map.Entry<Path, String> entry : backups.entrySet()) {
-            try {
-                Files.writeString(entry.getKey(), entry.getValue());
-                log.debug("[CompilerSandbox] Restored: {}", entry.getKey());
-            } catch (IOException e) {
-                log.error("[CompilerSandbox] CRITICAL: Failed to restore {}: {}", entry.getKey(), e.getMessage());
-            }
-        }
-        for (Path newFile : newFiles) {
-            try {
-                Files.deleteIfExists(newFile);
-            } catch (IOException e) {
-                log.warn("[CompilerSandbox] Could not delete temp file {}: {}", newFile, e.getMessage());
-            }
-        }
-    }
-
-    /** Resolves the effective project root, preferring the config value over the passed-in value */
+    /**
+     * Resolves the effective project root, preferring configured value.
+     */
     private String resolveProjectRoot(String passedRoot) {
         if (configuredProjectRoot != null && !configuredProjectRoot.isBlank()) {
             return configuredProjectRoot;
@@ -327,13 +239,6 @@ public class CompilerSandboxService {
         if (passedRoot != null && !passedRoot.isBlank()) {
             return passedRoot;
         }
-        // Default: current working directory (where Spring Boot runs from)
         return System.getProperty("user.dir");
-    }
-
-    private String truncate(String text, int maxChars) {
-        if (text == null) return "";
-        if (text.length() <= maxChars) return text;
-        return text.substring(0, maxChars) + "\n... [output truncated]";
     }
 }

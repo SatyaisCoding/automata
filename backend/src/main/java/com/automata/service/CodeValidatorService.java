@@ -106,10 +106,14 @@ public class CodeValidatorService {
      * @return ValidationResult whose errors list contains real compiler error lines
      */
     public ValidationResult runCompilerValidation(List<FileChange> fileChanges, String projectRoot) {
+        return runCompilerValidation(null, fileChanges, projectRoot);
+    }
+
+    public ValidationResult runCompilerValidation(String jobId, List<FileChange> fileChanges, String projectRoot) {
         List<String> errors = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
 
-        CompilationResult compResult = compilerSandboxService.runCompilerCheck(fileChanges, projectRoot);
+        CompilationResult compResult = compilerSandboxService.runCompilerCheck(jobId, fileChanges, projectRoot);
 
         if (compResult.isPassed()) {
             warnings.add("Compiler passed in " + compResult.getDurationMs() + "ms (" + compResult.getProjectType() + ")");
@@ -146,7 +150,11 @@ public class CodeValidatorService {
      * useful when the caller needs timing/output for logging.
      */
     public CompilationResult getCompilationResult(List<FileChange> fileChanges, String projectRoot) {
-        return compilerSandboxService.runCompilerCheck(fileChanges, projectRoot);
+        return getCompilationResult(null, fileChanges, projectRoot);
+    }
+
+    public CompilationResult getCompilationResult(String jobId, List<FileChange> fileChanges, String projectRoot) {
+        return compilerSandboxService.runCompilerCheck(jobId, fileChanges, projectRoot);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
