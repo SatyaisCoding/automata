@@ -1,22 +1,44 @@
 package com.automata.service;
 
+import com.automata.model.ExtractedErrorInfo;
+import com.automata.model.JiraTicket;
+import com.automata.service.rag.HybridRetrieverService;
+import com.automata.service.rag.RepositoryCacheService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.automata.model.JiraTicket;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.io.File;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+/**
+ * CodeContextService — Intelligent repository context retriever.
+ *
+ * <p>Phase 3 Upgrade:
+ * <ul>
+ *   <li>Integrated with {@link RepositoryCacheService} for in-memory git tree caching.</li>
+ *   <li>Integrated with {@link HybridRetrieverService} for AST symbol & stack trace frame ranking.</li>
+ *   <li>Intelligent focus-window context slicing around target line numbers.</li>
+ *   <li>Resilient local filesystem fallback for offline/test environments.</li>
+ * </ul>
+ */
 @Slf4j
 @Service
 public class CodeContextService {
@@ -30,17 +52,23 @@ public class CodeContextService {
     @Value("${automata.github-repo:}")
     private String githubRepo;
 
+    @Value("${automata.github-default-branch:main}")
+    private String defaultBranch;
+
+    @Value("${automata.compiler.project-root:}")
+    private String localProjectRoot;
+
+    @Autowired
+    private RepositoryCacheService repositoryCacheService;
+
+    @Autowired
+    private HybridRetrieverService hybridRetrieverService;
+
+    @Autowired
+    private ErrorExtractor errorExtractor;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final HttpClient httpClient = HttpClient.newHttpClient();
-
-    private static final Set<String> STOP_WORDS = Set.of(
-        "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "is", "are", 
-        "was", "were", "be", "been", "have", "has", "had", "do", "does", "did", "will", "would", "should", 
-        "could", "may", "might", "must", "can", "this", "that", "these", "those", "i", "you", "he", "she", 
-        "it", "we", "they", "what", "which", "who", "when", "where", "why", "how", "all", "each", "every", 
-        "both", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", 
-        "so", "than", "too", "very", "just", "now"
-    );
 
     @Data
     @AllArgsConstructor
@@ -49,184 +77,233 @@ public class CodeContextService {
         private String content;
     }
 
-    private List<String> extractKeywords(JiraTicket ticket) {
-        String text = (ticket.getSummary() + " " + ticket.getDescription()).toLowerCase();
-        String[] words = text.split("\\s+");
-
-        Set<String> keywords = new LinkedHashSet<>();
-        for (String word : words) {
-            String clean = word.replaceAll("[^a-zA-Z]", "");
-            if (clean.length() > 3 && !STOP_WORDS.contains(clean)) {
-                keywords.add(clean);
-            }
-        }
-
-        return keywords.stream().limit(20).collect(Collectors.toList());
-    }
-
-    private boolean shouldIgnoreFile(String path) {
-        List<String> ignorePatterns = List.of(
-            "node_modules", "dist", "build", ".next", ".env", ".git", "coverage", ".DS_Store"
-        );
-        return ignorePatterns.stream().anyMatch(path::contains);
-    }
-
-    private boolean hasRelevantExtension(String path) {
-        return path.endsWith(".ts") || path.endsWith(".tsx") || path.endsWith(".js") || path.endsWith(".jsx")
-                || path.endsWith(".java") || path.endsWith(".py") || path.endsWith(".go")
-                || path.endsWith(".properties") || path.endsWith(".xml") || path.endsWith(".yml") || path.endsWith(".yaml");
-    }
-
-    private int scoreFile(String path, List<String> keywords) {
-        String lowerPath = path.toLowerCase();
-        int score = 0;
-
-        for (String keyword : keywords) {
-            if (lowerPath.contains(keyword)) {
-                score += 10;
-            }
-
-            String[] parts = lowerPath.split("/");
-            String filename = parts.length > 0 ? parts[parts.length - 1] : "";
-            if (filename.contains(keyword)) {
-                score += 20;
-            }
-        }
-
-        return score;
-    }
-
+    /**
+     * Retrieves code context for a Jira ticket using symbol-aware hybrid RAG.
+     */
     public List<CodeContext> getCodeContext(JiraTicket ticket) {
+        ExtractedErrorInfo errorInfo = errorExtractor.extractErrorInfo(ticket.getDescription());
+        return getCodeContext(ticket, errorInfo);
+    }
+
+    /**
+     * Overloaded method accepting pre-extracted error info to avoid re-parsing.
+     */
+    public List<CodeContext> getCodeContext(JiraTicket ticket, ExtractedErrorInfo errorInfo) {
         try {
-            List<String> keywords = extractKeywords(ticket);
-            log.info("[INFO] Extracted keywords: {}", keywords);
+            log.info("[CodeContext] Gathering intelligent repository context for ticket: {}", ticket.getKey());
 
+            // 1. Fetch repository file list (via Cache or GitHub API or Local Disk)
             List<String> allFiles = fetchRepositoryTree();
-            log.info("[INFO] Found {} files in repository", allFiles.size());
+            log.info("[CodeContext] Repository tree contains {} files", allFiles.size());
 
-            // Score and filter files
-            List<ScoredFile> relevantFiles = allFiles.stream()
-                    .filter(path -> hasRelevantExtension(path) && !shouldIgnoreFile(path))
-                    .map(path -> new ScoredFile(path, scoreFile(path, keywords)))
-                    .sorted((a, b) -> Integer.compare(b.score, a.score))
-                    .limit(3)
-                    .collect(Collectors.toList());
+            // 2. Multi-Signal Ranking via HybridRetrieverService
+            List<HybridRetrieverService.ScoredCandidate> topCandidates =
+                    hybridRetrieverService.rankFiles(allFiles, ticket, errorInfo);
 
-            log.info("[INFO] Selected files: {}", relevantFiles.stream()
-                    .map(sf -> sf.path + " (score: " + sf.score + ")")
-                    .collect(Collectors.toList()));
+            if (topCandidates.isEmpty()) {
+                log.warn("[CodeContext] No matching files identified for ticket: {}", ticket.getKey());
+                return Collections.emptyList();
+            }
 
-            List<java.util.concurrent.CompletableFuture<CodeContext>> contentFutures = relevantFiles.stream()
-                    .map(sf -> java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+            // 3. Fetch content and apply smart context slicing in parallel
+            List<CompletableFuture<CodeContext>> futures = topCandidates.stream()
+                    .map(candidate -> CompletableFuture.supplyAsync(() -> {
                         try {
-                            String content = fetchFileContent(sf.path);
-                            return new CodeContext(sf.path, content);
+                            String rawContent = fetchFileContent(candidate.getPath());
+                            String slicedContent = hybridRetrieverService.sliceContent(
+                                    candidate.getPath(),
+                                    rawContent,
+                                    candidate.getTargetLineNumber()
+                            );
+                            return new CodeContext(candidate.getPath(), slicedContent);
                         } catch (Exception e) {
-                            log.error("[ERROR] Failed to fetch content for {}: {}", sf.path, e.getMessage());
+                            log.error("[CodeContext] Failed to fetch content for {}: {}", candidate.getPath(), e.getMessage());
                             return null;
                         }
                     }))
                     .collect(Collectors.toList());
 
-            List<CodeContext> contexts = contentFutures.stream()
-                    .map(java.util.concurrent.CompletableFuture::join)
+            List<CodeContext> contexts = futures.stream()
+                    .map(CompletableFuture::join)
                     .filter(Objects::nonNull)
                     .collect(Collectors.toList());
 
+            log.info("[CodeContext] Successfully assembled {} context file(s) for prompt", contexts.size());
             return contexts;
+
         } catch (Exception e) {
-            log.error("[ERROR] Error fetching code context: {}", e.getMessage());
-            return List.of();
+            log.error("[CodeContext] Error gathering code context: {}", e.getMessage(), e);
+            return Collections.emptyList();
         }
     }
 
-    private List<String> fetchRepositoryTree() throws Exception {
-        if (githubToken.isEmpty() || githubOwner.isEmpty() || githubRepo.isEmpty()) {
-            throw new IllegalStateException("GitHub credentials not configured (GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO)");
+    /**
+     * Fetches repository tree, consulting in-memory cache before initiating remote network calls.
+     */
+    public List<String> fetchRepositoryTree() throws Exception {
+        // 1. Check in-memory repository cache
+        Optional<RepositoryCacheService.CachedRepoTree> cached =
+                repositoryCacheService.getTree(githubOwner, githubRepo, defaultBranch);
+        if (cached.isPresent()) {
+            log.debug("[CodeContext] Utilizing cached repository tree ({} files)", cached.get().getFiles().size());
+            return cached.get().getFiles();
         }
 
-        // Get default branch
-        String repoUrl = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo;
-        HttpRequest repoRequest = HttpRequest.newBuilder()
-                .uri(URI.create(repoUrl))
-                .header("Authorization", "token " + githubToken)
-                .header("Accept", "application/vnd.github.v3+json")
-                .GET()
-                .build();
-
-        HttpResponse<String> repoResponse = httpClient.send(repoRequest, HttpResponse.BodyHandlers.ofString());
-        if (repoResponse.statusCode() != 200) {
-            throw new RuntimeException("Failed to fetch repository details: " + repoResponse.body());
+        // 2. If GitHub credentials missing, attempt local disk fallback
+        if (githubToken.isBlank() || githubOwner.isBlank() || githubRepo.isBlank()) {
+            log.warn("[CodeContext] GitHub credentials not fully configured; attempting local file scan fallback");
+            return scanLocalProjectFiles();
         }
 
-        JsonNode repoNode = objectMapper.readTree(repoResponse.body());
-        String defaultBranch = repoNode.path("default_branch").asText("main");
+        // 3. Remote GitHub REST API Fetch
+        try {
+            String branch = resolveDefaultBranch();
+            String treeUrl = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo +
+                    "/git/trees/" + branch + "?recursive=1";
 
-        // Fetch tree recursively
-        String treeUrl = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo + "/git/trees/" + defaultBranch + "?recursive=1";
-        HttpRequest treeRequest = HttpRequest.newBuilder()
-                .uri(URI.create(treeUrl))
-                .header("Authorization", "token " + githubToken)
-                .header("Accept", "application/vnd.github.v3+json")
-                .GET()
-                .build();
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                    .uri(URI.create(treeUrl))
+                    .header("Authorization", "token " + githubToken)
+                    .header("Accept", "application/vnd.github.v3+json")
+                    .GET();
 
-        HttpResponse<String> treeResponse = httpClient.send(treeRequest, HttpResponse.BodyHandlers.ofString());
-        if (treeResponse.statusCode() != 200) {
-            throw new RuntimeException("Failed to fetch repository tree: " + treeResponse.body());
-        }
+            HttpResponse<String> response = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
 
-        JsonNode treeNode = objectMapper.readTree(treeResponse.body());
-        JsonNode treeList = treeNode.path("tree");
-        List<String> files = new ArrayList<>();
-        for (JsonNode node : treeList) {
-            if ("blob".equals(node.path("type").asText())) {
-                files.add(node.path("path").asText());
+            if (response.statusCode() == 200) {
+                JsonNode treeNode = objectMapper.readTree(response.body());
+                String treeSha = treeNode.path("sha").asText("");
+                String etag = response.headers().firstValue("ETag").orElse(null);
+
+                List<String> files = new ArrayList<>();
+                for (JsonNode node : treeNode.path("tree")) {
+                    if ("blob".equals(node.path("type").asText())) {
+                        files.add(node.path("path").asText());
+                    }
+                }
+
+                // Cache in memory
+                repositoryCacheService.putTree(githubOwner, githubRepo, branch, files, treeSha, etag);
+                return files;
+
+            } else if (response.statusCode() == 403 || response.statusCode() == 429) {
+                log.warn("[CodeContext] GitHub rate limit hit (HTTP {}). Checking stale cache or local fallback.", response.statusCode());
+                return scanLocalProjectFiles();
+            } else {
+                throw new RuntimeException("Failed to fetch repository tree: HTTP " + response.statusCode() + " - " + response.body());
             }
+        } catch (Exception e) {
+            log.error("[CodeContext] Remote tree fetch failed: {}. Falling back to local files.", e.getMessage());
+            return scanLocalProjectFiles();
         }
-
-        return files;
     }
 
-    private String fetchFileContent(String path) throws Exception {
-        String url = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo + "/contents/" + path.replace("/", "%2F");
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("Authorization", "token " + githubToken)
-                .header("Accept", "application/vnd.github.v3+json")
-                .GET()
-                .build();
-
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() != 200) {
-            throw new RuntimeException("Failed to fetch file content for " + path + ": " + response.body());
+    /**
+     * Resolves default branch from GitHub or falls back to configured default.
+     */
+    private String resolveDefaultBranch() {
+        if (defaultBranch != null && !defaultBranch.isBlank()) {
+            return defaultBranch;
         }
+        try {
+            String repoUrl = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo;
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(repoUrl))
+                    .header("Authorization", "token " + githubToken)
+                    .header("Accept", "application/vnd.github.v3+json")
+                    .GET()
+                    .build();
 
-        JsonNode node = objectMapper.readTree(response.body());
-        String encoding = node.path("encoding").asText();
-        String content = node.path("content").asText();
-
-        if ("base64".equals(encoding) && content != null) {
-            // Remove whitespace from base64 encoding before decoding
-            String cleanedContent = content.replaceAll("\\s", "");
-            byte[] decodedBytes = Base64.getDecoder().decode(cleanedContent);
-            String text = new String(decodedBytes, StandardCharsets.UTF_8);
-            if (text.length() > 8000) {
-                return text.substring(0, 8000) + "\n// ... (truncated)";
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                JsonNode node = objectMapper.readTree(response.body());
+                return node.path("default_branch").asText("main");
             }
-            return text;
-        }
-
-        throw new RuntimeException("Unsupported encoding for file: " + path);
+        } catch (Exception ignored) {}
+        return "main";
     }
 
-    private static class ScoredFile {
-        String path;
-        int score;
-
-        ScoredFile(String path, int score) {
-            this.path = path;
-            this.score = score;
+    /**
+     * Fetches file content from GitHub or local disk.
+     */
+    public String fetchFileContent(String path) throws Exception {
+        if (githubToken.isBlank() || githubOwner.isBlank() || githubRepo.isBlank()) {
+            return readLocalFileContent(path);
         }
+
+        try {
+            String encodedPath = path.replace("/", "%2F");
+            String url = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo + "/contents/" + encodedPath;
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .header("Authorization", "token " + githubToken)
+                    .header("Accept", "application/vnd.github.v3+json")
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                JsonNode node = objectMapper.readTree(response.body());
+                String encoding = node.path("encoding").asText();
+                String content = node.path("content").asText();
+
+                if ("base64".equals(encoding) && content != null) {
+                    String cleaned = content.replaceAll("\\s", "");
+                    byte[] decoded = Base64.getDecoder().decode(cleaned);
+                    return new String(decoded, StandardCharsets.UTF_8);
+                }
+            } else if (response.statusCode() == 403 || response.statusCode() == 404) {
+                return readLocalFileContent(path);
+            }
+            throw new RuntimeException("Failed to fetch file " + path + ": HTTP " + response.statusCode());
+        } catch (Exception e) {
+            log.warn("[CodeContext] Failed remote fetch for {}, attempting local file read: {}", path, e.getMessage());
+            return readLocalFileContent(path);
+        }
+    }
+
+    private List<String> scanLocalProjectFiles() {
+        Path root = resolveProjectRoot();
+        if (root == null || !Files.exists(root)) {
+            return Collections.emptyList();
+        }
+
+        try (Stream<Path> stream = Files.walk(root, 10)) {
+            return stream.filter(Files::isRegularFile)
+                    .map(p -> root.relativize(p).toString().replace('\\', '/'))
+                    .filter(p -> !p.startsWith("target/") && !p.startsWith(".git/") && !p.startsWith("node_modules/"))
+                    .collect(Collectors.toList());
+        } catch (IOException e) {
+            log.error("[CodeContext] Local project scan failed: {}", e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private String readLocalFileContent(String relativePath) throws IOException {
+        Path root = resolveProjectRoot();
+        if (root == null) {
+            throw new IOException("Cannot read local file " + relativePath + ": project root unavailable");
+        }
+        Path target = root.resolve(relativePath).normalize();
+        if (!Files.exists(target)) {
+            throw new IOException("Local file not found: " + target);
+        }
+        return Files.readString(target, StandardCharsets.UTF_8);
+    }
+
+    private Path resolveProjectRoot() {
+        if (localProjectRoot != null && !localProjectRoot.isBlank()) {
+            Path p = Paths.get(localProjectRoot).toAbsolutePath().normalize();
+            if (Files.exists(p)) return p;
+        }
+
+        // Try user.dir and parent
+        Path userDir = Paths.get(System.getProperty("user.dir")).toAbsolutePath().normalize();
+        if (Files.exists(userDir.resolve("pom.xml")) || Files.exists(userDir.resolve("package.json"))) {
+            return userDir;
+        }
+        if (userDir.getParent() != null && Files.exists(userDir.getParent().resolve("pom.xml"))) {
+            return userDir.getParent();
+        }
+        return userDir;
     }
 }
